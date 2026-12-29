@@ -864,8 +864,7 @@ export default function Home() {
     hash: "",
     signals: {},
   });
-  const leadIdentityRef = useRef<{ id: string; createdAt: number; fillSeconds: number } | null>(null);
-  const leadAttemptRef = useRef(0);
+  const leadIdentityRef = useRef<{ id: string; fillSeconds: number } | null>(null);
   const sentMeterRejectRef = useRef(false);
   const trackedStepsRef = useRef<Set<string>>(new Set());
   const trackedAutoZipRef = useRef(false);
@@ -1570,11 +1569,9 @@ export default function Home() {
 
     // El mismo ID en todos los intentos de este lead.
     const session = getFunnelSession();
-    const tappedAt = Date.now();
     leadIdentityRef.current ??= {
       id: createUuid(),
-      createdAt: tappedAt,
-      fillSeconds: Math.max(0, Math.round((tappedAt - session.firstLoadAt) / 1000)),
+      fillSeconds: Math.max(0, Math.round((Date.now() - session.firstLoadAt) / 1000)),
     };
     const leadIdentity = leadIdentityRef.current;
 
@@ -1663,8 +1660,6 @@ export default function Home() {
       const shouldUsePayPerCallThankYou = isPayPerCallWindowOpen(activeRuntimeConfig);
 
       const sendLead = (token: string) => {
-        leadAttemptRef.current += 1;
-
         return fetch("/api/lead-iul-v4", {
           method: "POST",
           headers: {
@@ -1684,8 +1679,6 @@ export default function Home() {
             },
             funnelCode: "X6U",
             leadId: leadIdentity.id,
-            leadAttempt: leadAttemptRef.current,
-            leadAgeMs: Math.max(0, Date.now() - leadIdentity.createdAt),
             session_id: session.id,
             fillSeconds: leadIdentity.fillSeconds,
             leadUrl: session.leadUrl,

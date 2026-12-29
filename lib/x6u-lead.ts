@@ -1,7 +1,5 @@
 import "server-only";
 
-import type { SupabaseClient } from "@supabase/supabase-js";
-
 // Todo lo de este archivo corre solo para el funnel X6U (/iul-v4).
 
 const urlParamNames = [
@@ -49,6 +47,8 @@ function getSecondsSince(isoDate: string, now: number) {
 }
 
 export type X6uPayloadInput = {
+  leadId: string;
+  leadStatus: "pending_call" | "ready_for_sell";
   answers: Record<string, unknown>;
   state: string;
   zipCode: string;
@@ -84,8 +84,8 @@ export type X6uPayloadInput = {
   riskFlags: string[];
 };
 
-/** El JSON de la columna payload: siempre los mismos campos, vacíos si no hay dato. */
-export function buildX6uPayload(leadId: string, input: X6uPayloadInput) {
+/** El JSON que recibe n8n: siempre los mismos campos, vacíos si no hay dato. */
+export function buildX6uPayload(input: X6uPayloadInput) {
   const leadUrl = text(input.leadUrl);
   const params = getSearchParams(leadUrl);
   const city = text(input.city);
@@ -112,10 +112,11 @@ export function buildX6uPayload(leadId: string, input: X6uPayloadInput) {
       domain: "best-life.pro",
       path: "/iul-v4",
       language: "es",
+      leadStatus: input.leadStatus,
     },
     url_parametros: Object.fromEntries(urlParamNames.map((name) => [name, params.get(name) ?? ""])),
     metadata: {
-      leadId,
+      leadId: input.leadId,
       session_id: text(input.sessionId),
       funnelCode: "X6U",
       funnelVersion: "v1",
@@ -157,150 +158,55 @@ export function buildX6uPayload(leadId: string, input: X6uPayloadInput) {
   };
 }
 
-// ---------- Guardar sin perder ni duplicar ----------
+// ---------- Envío a n8n ----------
 
-const maxTries = 4; // el primer intento y hasta 3 reintentos
-const insertTimeoutMs = 8000;
-const queryTimeoutMs = 4000;
-const clockMarginMs = 10_000;
+const maxTries = 3;
+const tryTimeoutMs = 10_000;
+const retryPauseMs = 500;
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * leads.lead_id es texto y lo pone Supabase (gen_eid), así que un intento repetido no choca solo.
- * Por eso, antes de volver a insertar se busca si el intento anterior de este mismo lead ya entró.
+ * n8n guarda el lead en Supabase; aquí solo se entrega. true = n8n respondió 2xx.
+ * Todos los intentos llevan el mismo cuerpo, con el mismo metadata.leadId.
+ * En los logs nunca va la dirección, el encabezado ni los datos del lead.
  */
-export async function saveX6uLead({
-  supabase,
-  table,
-  row,
-  firstTapAt,
-  isRepeated,
-  deadline,
-}: {
-  supabase: SupabaseClient;
-  table: string;
-  row: Record<string, unknown> & { funnel_id: string; phone_number: string };
-  firstTapAt: number;
-  isRepeated: boolean;
-  deadline: number;
-}): Promise<{ leadId: string; existed: boolean } | null> {
-  const since = new Date(firstTapAt - clockMarginMs).toISOString();
-  let mustLook = isRepeated;
+export async function sendX6uLeadToN8n(payload: ReturnType<typeof buildX6uPayload>) {
+  const url = process.env.WEBHOOK_URL?.trim();
+  const headerName = process.env.WEBHOOK_HEADER?.trim();
+  const headerValue = process.env.WEBHOOK_TOKEN;
 
-  const findSaved = async () => {
-    const { data, error } = await supabase
-      .from(table)
-      .select("lead_id")
-      .eq("funnel_id", row.funnel_id)
-      .eq("phone_number", row.phone_number)
-      .gte("created_at", since)
-      .order("created_at", { ascending: true })
-      .limit(1)
-      .abortSignal(AbortSignal.timeout(queryTimeoutMs));
-    if (error) throw error;
-    return data?.[0]?.lead_id ? String(data[0].lead_id) : "";
-  };
+  if (!url || !headerName || !headerValue?.trim()) {
+    console.error("X6U n8n: falta WEBHOOK_URL, WEBHOOK_HEADER o WEBHOOK_TOKEN");
+    return false;
+  }
 
-  for (let tryNumber = 0; tryNumber < maxTries && Date.now() < deadline; tryNumber += 1) {
-    if (tryNumber > 0) await wait(300 * tryNumber);
+  const body = JSON.stringify(payload);
+
+  for (let tryNumber = 1; tryNumber <= maxTries; tryNumber += 1) {
+    if (tryNumber > 1) await wait(retryPauseMs);
 
     try {
-      if (mustLook) {
-        const savedId = await findSaved();
-        if (savedId) return { leadId: savedId, existed: true };
-      }
-
-      mustLook = true;
-      const { data, error } = await supabase
-        .from(table)
-        .insert(row)
-        .select("lead_id")
-        .abortSignal(AbortSignal.timeout(insertTimeoutMs))
-        .single();
-      if (error) throw error;
-      if (data?.lead_id) return { leadId: String(data.lead_id), existed: false };
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", [headerName]: headerValue },
+        body,
+        cache: "no-store",
+        redirect: "manual", // la clave no viaja a otra dirección
+        signal: AbortSignal.timeout(tryTimeoutMs),
+      });
+      void response.body?.cancel().catch(() => {});
+      if (response.ok) return true;
+      console.error(`X6U n8n: intento ${tryNumber}, respuesta ${response.status}`);
     } catch (error) {
-      console.error("Supabase lead insert failed", error);
+      console.error(`X6U n8n: intento ${tryNumber}, ${error instanceof Error ? error.name : "error"}`);
     }
   }
 
-  // El último intento pudo haber entrado aunque la respuesta no llegara.
-  try {
-    const savedId = await findSaved();
-    if (savedId) return { leadId: savedId, existed: true };
-  } catch (error) {
-    console.error("Supabase lead lookup failed", error);
-  }
-
-  return null;
+  return false;
 }
 
-/**
- * El pipeline de venta puede crear antes la fila de metadata solo con lead_status_history:
- * por eso "ya la tiene" significa que ya tiene submitted_at, y se usa upsert como siempre.
- */
-export async function saveX6uMetadata({
-  supabase,
-  table,
-  row,
-  mustLook: initialMustLook,
-  deadline,
-}: {
-  supabase: SupabaseClient;
-  table: string;
-  row: Record<string, unknown> & { lead_id: string };
-  mustLook: boolean;
-  deadline: number;
-}): Promise<{ savedNow: boolean; creatorCookie: string } | null> {
-  let mustLook = initialMustLook;
-  let triedToWrite = false;
-
-  const findSaved = async () => {
-    const { data, error } = await supabase
-      .from(table)
-      .select("submitted_at,payload")
-      .eq("lead_id", row.lead_id)
-      .limit(1)
-      .abortSignal(AbortSignal.timeout(queryTimeoutMs));
-    if (error) throw error;
-    const saved = data?.[0];
-    if (!saved?.submitted_at) return null;
-    const metadata = (saved.payload as { metadata?: { creatorCookie?: unknown } } | null)?.metadata;
-    return { savedNow: triedToWrite, creatorCookie: text(metadata?.creatorCookie) };
-  };
-
-  for (let tryNumber = 0; tryNumber < maxTries && Date.now() < deadline; tryNumber += 1) {
-    if (tryNumber > 0) await wait(300 * tryNumber);
-
-    try {
-      if (mustLook) {
-        const saved = await findSaved();
-        if (saved) return saved;
-      }
-
-      mustLook = true;
-      triedToWrite = true;
-      const { error } = await supabase
-        .from(table)
-        .upsert(row, { onConflict: "lead_id" })
-        .abortSignal(AbortSignal.timeout(insertTimeoutMs));
-      if (error) throw error;
-      return { savedNow: true, creatorCookie: "" };
-    } catch (error) {
-      console.error("Supabase lead metadata insert failed", error);
-    }
-  }
-
-  try {
-    return await findSaved();
-  } catch (error) {
-    console.error("Supabase lead metadata lookup failed", error);
-    return null;
-  }
-}
-
-// ---------- PostHog: lead guardado ----------
+// ---------- PostHog: lead entregado ----------
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export async function avisarLeadPostHog(d: any) {

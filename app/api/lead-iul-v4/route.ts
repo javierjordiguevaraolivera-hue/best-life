@@ -17,11 +17,10 @@ import {
 import {
   avisarLeadPostHog,
   buildX6uPayload,
-  saveX6uLead,
-  saveX6uMetadata,
+  sendX6uLeadToN8n,
 } from "@/lib/x6u-lead";
 
-// Alcanza para los reintentos de X6U cuando Supabase falla o tarda.
+// Alcanza para los reintentos de X6U cuando n8n falla o tarda.
 export const maxDuration = 60;
 
 type LeadPayload = {
@@ -40,8 +39,6 @@ type LeadPayload = {
   // Solo los manda /iul-v4 (funnel X6U).
   funnelCode?: string;
   leadId?: string;
-  leadAttempt?: number;
-  leadAgeMs?: number;
   session_id?: string;
   fillSeconds?: number;
   leadUrl?: string;
@@ -229,9 +226,8 @@ function getLeadDomain() {
 }
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const X6U_SAVE_BUDGET_MS = 40_000;
 
-/** Funnel X6U (/iul-v4). Las demás páginas siguen por el camino de siempre, más abajo. */
+/** Funnel X6U (/iul-v4): el lead va a n8n y n8n lo guarda. Las demás páginas siguen por el camino de siempre, más abajo. */
 async function handleX6uLead(request: NextRequest, body: LeadPayload) {
   const receivedAt = Date.now();
   const withDeviceCookies = (response: NextResponse) => {
@@ -243,17 +239,6 @@ async function handleX6uLead(request: NextRequest, body: LeadPayload) {
     return response;
   };
   const cookie = (name: string) => request.cookies.get(name)?.value?.trim() || "";
-
-  const supabase = createSupabaseAdminClient();
-
-  if (!supabase) {
-    return withDeviceCookies(
-      NextResponse.json(
-        { error: "Supabase server credentials are not configured" },
-        { status: 500 }
-      )
-    );
-  }
 
   const answers = body.answers || {};
   const phoneNumber = normalizeUsPhone(answers.phoneNumber);
@@ -277,8 +262,6 @@ async function handleX6uLead(request: NextRequest, body: LeadPayload) {
     "unknown";
   const deviceId = String(body.meta?.deviceId || cookie(deviceCookieName)).trim();
   const trustedFormCertUrl = normalizeString(body.meta?.trustedFormCertUrl);
-  const adaccountName = normalizeString(body.meta?.adaccountName);
-  const adId = normalizeString(body.meta?.adId);
   const leadUrl = normalizeString(body.meta?.leadUrl);
   const userAgent = normalizeString(request.headers.get("user-agent"));
   maybePruneAttemptStores(receivedAt);
@@ -295,23 +278,19 @@ async function handleX6uLead(request: NextRequest, body: LeadPayload) {
     ...(deviceVelocityCount >= 4 ? ["high_velocity_device"] : []),
   ];
 
-  const submittedAt = new Date(receivedAt).toISOString();
-  const funnelId = getFunnelId(body.page);
   const state = normalizeState(answers.state);
   const zipCode = normalizeZipCode(answers.zipCode);
   const phoneLookup = {
     carrier: normalizeString(body.phoneLookup?.carrier),
     phoneType: normalizeString(body.phoneLookup?.phoneType),
-    phoneRegion: normalizeString(body.phoneLookup?.phoneRegion),
   };
-  const pageLeadId = uuidPattern.test(normalizeString(body.leadId))
+  const leadId = uuidPattern.test(normalizeString(body.leadId))
     ? normalizeString(body.leadId)
     : crypto.randomUUID();
-  const leadAgeMs = Math.min(Math.max(Number(body.leadAgeMs) || 0, 0), 24 * 60 * 60 * 1000);
-  const deadline = receivedAt + X6U_SAVE_BUDGET_MS;
   const creatorCookie = cookie(x6uCreatorCookie) || createX6uCreatorId();
-  // El payload se arma una vez; leadId se completa cuando Supabase da el ID.
-  const payload = buildX6uPayload("", {
+  const payload = buildX6uPayload({
+    leadId,
+    leadStatus: body.meta?.salePath === "call" ? "pending_call" : "ready_for_sell",
     answers,
     state,
     zipCode,
@@ -322,7 +301,7 @@ async function handleX6uLead(request: NextRequest, body: LeadPayload) {
     ip: requestIp === "unknown" ? "" : requestIp,
     trustedFormCertUrl,
     sessionId: body.session_id,
-    submittedAt,
+    submittedAt: new Date(receivedAt).toISOString(),
     receivedAt,
     fillSeconds: body.fillSeconds,
     leadUrl: body.leadUrl || leadUrl,
@@ -340,111 +319,31 @@ async function handleX6uLead(request: NextRequest, body: LeadPayload) {
     riskFlags,
   });
 
-  // leads.lead_id es texto y lo pone Supabase, no la página.
-  const savedLead = await saveX6uLead({
-    supabase,
-    table: process.env.SUPABASE_LEADS_TABLE?.trim() || "leads",
-    row: {
-      funnel_id: funnelId,
-      age_group: normalizeString(answers.ageGroup),
-      insurance_goal: normalizeString(answers.insuranceGoal),
-      state: state || null,
-      zip_code: zipCode,
-      first_name: normalizeString(answers.firstName),
-      last_name: normalizeString(answers.lastName),
-      phone_number: phoneNumber,
-      email: normalizeString(answers.email),
-      lead_status: body.meta?.salePath === "call" ? "pending_call" : "ready_for_sell",
-      trustedform_cert_url: trustedFormCertUrl || null,
-      language: getLeadLanguage(),
-      source: getLeadSource(),
-      domain: getLeadDomain(),
-      sub1: normalizeString(answers.sub1) || null,
-      sub2: normalizeString(answers.sub2) || null,
-      ad_id: adId || null,
-      funnel_type: "C",
-      city: payload.lead.city || null,
-      carrier: payload.lead.carrier || null,
-      ip_address: payload.lead.ip || null,
-      platform: payload.url_parametros.platform || null,
-      channel: payload.url_parametros.channel || null,
-      acquisition_type: payload.url_parametros.acquisition_type || null,
-      vertical: "iul_insurance",
-    },
-    firstTapAt: receivedAt - leadAgeMs,
-    isRepeated: Number(body.leadAttempt) > 1,
-    deadline,
-  });
-
-  if (!savedLead) {
+  if (!(await sendX6uLeadToN8n(payload))) {
     return withDeviceCookies(
       NextResponse.json(
+        // Es el texto que la persona ya veía cuando no se podía guardar.
         { error: "No pudimos guardar el lead en Supabase" },
         { status: 502 }
       )
     );
   }
 
-  const { leadId } = savedLead;
-  payload.metadata.leadId = leadId;
-  const savedMetadata = await saveX6uMetadata({
-    supabase,
-    table: process.env.SUPABASE_LEAD_METADATA_TABLE?.trim() || "lead_metadata",
-    row: {
-      lead_id: leadId,
-      application_id: buildApplicationNumber(leadId),
-      source: "best-life-next-iul-v4",
-      page: body.page || "home",
-      submitted_at: submittedAt,
-      ip_address: requestIp,
-      geolocation: geo,
-      device_id: deviceId || null,
-      validation: {
-        phoneCountry: "US",
-        phoneProvider: "veriphone",
-        phoneType: phoneLookup.phoneType,
-        phoneCarrier: phoneLookup.carrier,
-        phoneRegion: phoneLookup.phoneRegion,
-        duplicatePhoneCount,
-        ipVelocityCount,
-        deviceVelocityCount,
-        flags: riskFlags,
-      },
-      risk_flags: riskFlags,
-      adaccount_name: adaccountName || null,
-      lead_url: leadUrl || null,
-      payload,
-    },
-    mustLook: savedLead.existed,
-    deadline,
+  const host = (request.headers.get("host") || "").split(":")[0];
+
+  after(async () => {
+    try {
+      await avisarLeadPostHog({
+        leadId,
+        session_id: normalizeString(body.session_id),
+        origen: body.e_o && typeof body.e_o === "object" ? body.e_o : {},
+        prueba: !!body.e_t || host === "localhost" || host.endsWith(".vercel.app"),
+        ip: payload.lead.ip,
+      });
+    } catch {
+      // n8n ya recibió el lead: si PostHog falla, no pasa nada más.
+    }
   });
-
-  if (!savedMetadata) {
-    return withDeviceCookies(
-      NextResponse.json(
-        { error: "No pudimos guardar la metadata del lead en Supabase" },
-        { status: 502 }
-      )
-    );
-  }
-
-  if (savedMetadata.savedNow) {
-    const host = (request.headers.get("host") || "").split(":")[0];
-
-    after(async () => {
-      try {
-        await avisarLeadPostHog({
-          leadId: pageLeadId,
-          session_id: normalizeString(body.session_id),
-          origen: body.e_o && typeof body.e_o === "object" ? body.e_o : {},
-          prueba: !!body.e_t || host === "localhost" || host.endsWith(".vercel.app"),
-          ip: payload.lead.ip,
-        });
-      } catch {
-        // El lead ya quedó guardado: si PostHog falla, no pasa nada más.
-      }
-    });
-  }
 
   const response = withDeviceCookies(
     NextResponse.json({
@@ -455,7 +354,7 @@ async function handleX6uLead(request: NextRequest, body: LeadPayload) {
   );
 
   try {
-    setX6uCreatorCookie(request, response, savedMetadata.creatorCookie || creatorCookie);
+    setX6uCreatorCookie(request, response, creatorCookie);
   } catch {
     // Igual que arriba.
   }
