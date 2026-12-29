@@ -7,6 +7,32 @@ import PopUp1 from "@/components/pop-up1";
 import { buildApplicationNumber } from "@/lib/application-number";
 import { createEventId, getUtmParams, pushGtmEvent, trackVercelIulV4VirtualPage } from "@/lib/gtm-events";
 import { formatUsPhone, normalizeUsPhone } from "@/lib/phone";
+import {
+  clearX6uSession,
+  createUuid,
+  getMeterOrigin,
+  getX6uSession,
+  isNewYorkZipPrefix,
+  lookupX6uZip,
+  sendMeterReject,
+  sendMeterStep,
+  type X6uSession,
+} from "@/lib/x6u-client";
+
+// Medidor (PostHog) solo para /iul-v4. Va en el HTML del servidor, en este orden.
+const meterScripts = `<script>window.ecomfy={q:[]};['step','lead','reject','track'].forEach(function(m){ecomfy[m]=function(){ecomfy.q.push([m,arguments])}})</script>
+<script async src="/e.js"
+  data-funnel="X6U" data-name="Best Life IUL"
+  data-type="C" data-version="v1"></script>`;
+const meterScriptsHtml = { __html: meterScripts };
+const meterStepNames: Partial<Record<string, string>> = {
+  age: "ageRange",
+  goal: "insuranceGoal",
+  state: "zipCode",
+  name: "firstName",
+  phone: "phoneNumber",
+};
+const phoneLookupMaxWaitMs = 1500;
 
 const questionnaireSecuritySeals = [
   {
@@ -155,28 +181,28 @@ type FunnelAnswers = {
 
 type PhoneValidationStatus = "idle" | "validating" | "valid" | "invalid";
 
-type PhoneVerificationEvidence = {
-  normalized: string;
-  phoneValid: true;
-  phoneType: "mobile" | "fixed_line" | "fixed_line_or_mobile";
+type PhoneLookup = {
   carrier: string;
-  countryCode: string;
-  country: string;
-  e164: string;
+  phoneType: string;
   phoneRegion: string;
+  countryCode: string;
+};
+
+type PhoneLookupInProgress = {
+  phone: string;
+  result: PhoneLookup | null;
+  finished: Promise<void>;
 };
 
 type PhoneVerifyResponse = {
   ok?: boolean;
-  normalized?: string;
-  reason?: string | null;
   flags?: string[];
-  veriphone?: PhoneVerificationEvidence | null;
-  verificationToken?: string | null;
+  lookup?: PhoneLookup | null;
 };
 
 type ZipLookupResponse = {
   location?: string | null;
+  city?: string | null;
   state?: string | null;
   zipCode?: string | null;
   source?: "zippopotam" | "vercel-ip" | "fallback";
@@ -318,17 +344,30 @@ function normalizeUsPhoneInput(value: string) {
   return normalizeUsPhone(value);
 }
 
+let memoryDeviceId = ""; // por si localStorage está bloqueado
+
 function getOrCreateDeviceId() {
   if (typeof window === "undefined") return "";
 
-  const existing = window.localStorage.getItem(deviceStorageKey);
+  let existing: string | null = memoryDeviceId;
+  try {
+    existing = window.localStorage.getItem(deviceStorageKey);
+  } catch {
+    // Sigue con la copia en memoria.
+  }
+
   if (existing) {
     setDeviceCookie(existing);
     return existing;
   }
 
   const newId = `bm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  window.localStorage.setItem(deviceStorageKey, newId);
+  memoryDeviceId = newId;
+  try {
+    window.localStorage.setItem(deviceStorageKey, newId);
+  } catch {
+    // Queda en memoria.
+  }
   setDeviceCookie(newId);
   return newId;
 }
@@ -807,8 +846,6 @@ export default function Home() {
   const [submitError, setSubmitError] = useState("");
   const [isSubmittingLead, setIsSubmittingLead] = useState(false);
   const [phoneValidationStatus, setPhoneValidationStatus] = useState<PhoneValidationStatus>("idle");
-  const [phoneVerificationToken, setPhoneVerificationToken] = useState("");
-  const [phoneVerification, setPhoneVerification] = useState<PhoneVerificationEvidence | null>(null);
   const [hasBlurredPhone, setHasBlurredPhone] = useState(false);
   const [leadToken, setLeadToken] = useState("");
   const [isPayPerCallPopupOpen, setIsPayPerCallPopupOpen] = useState(false);
@@ -821,6 +858,15 @@ export default function Home() {
   const phoneValidationTimeoutRef = useRef<number | null>(null);
   const phoneValidationRequestRef = useRef(0);
   const phoneValidationAbortRef = useRef<AbortController | null>(null);
+  const phoneLookupRef = useRef<PhoneLookupInProgress | null>(null);
+  const sessionRef = useRef<X6uSession | null>(null);
+  const fingerprintRef = useRef<{ hash: string; signals: Record<string, string> }>({
+    hash: "",
+    signals: {},
+  });
+  const leadIdentityRef = useRef<{ id: string; createdAt: number; fillSeconds: number } | null>(null);
+  const leadAttemptRef = useRef(0);
+  const sentMeterRejectRef = useRef(false);
   const trackedStepsRef = useRef<Set<string>>(new Set());
   const trackedAutoZipRef = useRef(false);
   const submittedLeadRef = useRef(false);
@@ -887,8 +933,42 @@ export default function Home() {
     };
   }
 
+  // La sesión en memoria manda: el lead que está saliendo usa siempre la suya.
+  function getFunnelSession() {
+    sessionRef.current ??= getX6uSession();
+    return sessionRef.current;
+  }
+
+  function reportRejection(reason: "age_over_65" | "state_not_available") {
+    if (sentMeterRejectRef.current) return;
+    sentMeterRejectRef.current = true;
+    sendMeterReject(getFunnelSession().id, reason);
+  }
+
   useEffect(() => {
     leadUrlRef.current = window.location.href;
+    if (!hasAgeRejectedCookie()) getFunnelSession();
+  }, []);
+
+  useEffect(() => {
+    const loadFingerprint = () => {
+      import("@/lib/fingerprint")
+        .then(({ getFingerprint }) => getFingerprint())
+        .then((fingerprint) => {
+          fingerprintRef.current = fingerprint;
+        })
+        .catch(() => {
+          // Sin huella, va vacía.
+        });
+    };
+
+    if (document.readyState === "complete") {
+      loadFingerprint();
+      return;
+    }
+
+    window.addEventListener("load", loadFingerprint, { once: true });
+    return () => window.removeEventListener("load", loadFingerprint);
   }, []);
 
   useEffect(() => {
@@ -959,8 +1039,7 @@ export default function Home() {
     phoneValidationAbortRef.current?.abort();
     phoneValidationAbortRef.current = null;
     const requestId = ++phoneValidationRequestRef.current;
-    setPhoneVerificationToken("");
-    setPhoneVerification(null);
+    phoneLookupRef.current = null;
 
     if (normalizedPhone.length !== 10) {
       const shouldShowIncompleteError =
@@ -972,14 +1051,25 @@ export default function Home() {
 
     setPhoneValidationStatus("validating");
     setPhoneError("");
+    // Con 10 dígitos el lead pasa. Veriphone solo aporta el carrier y el tipo de línea.
+    let finishLookup = () => {};
+    const lookup: PhoneLookupInProgress = {
+      phone: normalizedPhone,
+      result: null,
+      finished: new Promise<void>((resolve) => {
+        finishLookup = resolve;
+      }),
+    };
+    phoneLookupRef.current = lookup;
     phoneValidationTimeoutRef.current = window.setTimeout(async () => {
       phoneValidationTimeoutRef.current = null;
       const controller = new AbortController();
       phoneValidationAbortRef.current = controller;
+      const giveUpTimeoutId = window.setTimeout(() => controller.abort(), 6000);
       pushGtmEvent("phone_verification_started", { funnel_id: "iul-v4" });
 
       try {
-        const response = await fetch("/api/phone-verify", {
+        const response = await fetch("/api/phone-verify?funnel=X6U", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ phone: normalizedPhone }),
@@ -988,43 +1078,33 @@ export default function Home() {
         });
         const result = (await response.json().catch(() => null)) as PhoneVerifyResponse | null;
 
-        if (requestId !== phoneValidationRequestRef.current || controller.signal.aborted) return;
+        if (requestId !== phoneValidationRequestRef.current) return;
 
-        if (
-          response.ok &&
-          result?.ok === true &&
-          result.normalized === normalizedPhone &&
-          result.veriphone &&
-          result.verificationToken
-        ) {
-          setPhoneValidationStatus("valid");
-          setPhoneVerification(result.veriphone);
-          setPhoneVerificationToken(result.verificationToken);
-          setPhoneError("");
+        lookup.result = result?.lookup || null;
+
+        if (response.ok && result?.ok === true) {
           pushGtmEvent("phone_verification_passed", {
             funnel_id: "iul-v4",
-            phone_type: result.veriphone.phoneType,
-            carrier: result.veriphone.carrier,
-            country_code: result.veriphone.countryCode,
+            phone_type: result.lookup?.phoneType,
+            carrier: result.lookup?.carrier,
+            country_code: result.lookup?.countryCode,
           });
-          return;
+        } else {
+          pushGtmEvent("phone_verification_failed", {
+            funnel_id: "iul-v4",
+            validation_reason: result?.flags?.join(",") || "request_failed",
+          });
         }
-
-        const reason = result?.reason || "No pudimos verificar el número ahora mismo. Intenta nuevamente.";
-        setPhoneValidationStatus("invalid");
-        setPhoneError(reason);
-        pushGtmEvent("phone_verification_failed", {
-          funnel_id: "iul-v4",
-          validation_reason: result?.flags?.join(",") || "request_failed",
-        });
-      } catch (error) {
-        if ((error as Error).name === "AbortError" || requestId !== phoneValidationRequestRef.current) return;
-        setPhoneValidationStatus("invalid");
-        setPhoneError("No pudimos verificar el número ahora mismo. Intenta nuevamente.");
+      } catch {
+        if (requestId !== phoneValidationRequestRef.current) return;
         pushGtmEvent("phone_verification_failed", {
           funnel_id: "iul-v4",
           validation_reason: "request_failed",
         });
+      } finally {
+        window.clearTimeout(giveUpTimeoutId);
+        finishLookup();
+        if (requestId === phoneValidationRequestRef.current) setPhoneValidationStatus("valid");
       }
     }, 350);
 
@@ -1043,6 +1123,10 @@ export default function Home() {
     if (trackedStepsRef.current.has(trackingKey)) return;
 
     trackedStepsRef.current.add(trackingKey);
+    const meterStepName = meterStepNames[currentStep];
+    if (meterStepName && !hasAgeRejectedCookie()) {
+      sendMeterStep(getFunnelSession().id, meterStepName);
+    }
     pushGtmEvent(currentQuestionIndex === 0 ? "PageView" : "ViewContent", {
       ...getGtmLeadPayload(),
       event_id: createEventId(currentQuestionIndex === 0 ? "pageview" : "viewcontent"),
@@ -1100,63 +1184,38 @@ export default function Home() {
       return;
     }
 
-    const controller = new AbortController();
+    let isCancelled = false;
     const timeoutId = window.setTimeout(async () => {
-      try {
-        setIsLookingUpZip(true);
+      setIsLookingUpZip(true);
+      const result = await lookupX6uZip<ZipLookupResponse>(zipCode);
+      if (isCancelled) return;
 
-        const response = await fetch(`/api/zip/${zipCode}?strict=zippopotam`, {
-          signal: controller.signal,
-          cache: "no-store",
-        });
+      if (result.kind === "found" && isResolvedUsZip(result.data, zipCode)) {
+        const data = result.data;
 
-        if (!response.ok) {
-          setAnswers((prev) => ({
-            ...prev,
-            locationText: defaultLocationText,
-            state: prev.state || prev.detectedState,
-          }));
-          return;
-        }
-
-        const data = (await response.json()) as ZipLookupResponse;
-
-        if (isResolvedUsZip(data, zipCode)) {
-          if (isBlockedState(data.state)) {
-            rejectByNewYork();
-            return;
-          }
-
-          setAnswers((prev) => ({
-            ...prev,
-            locationText: data.location || defaultLocationText,
-            state: data.state || prev.state || prev.detectedState,
-          }));
+        if (isBlockedState(data.state)) {
+          rejectByNewYork();
           return;
         }
 
         setAnswers((prev) => ({
           ...prev,
+          locationText: data.location || defaultLocationText,
+          state: data.state || prev.state || prev.detectedState,
+        }));
+      } else {
+        setAnswers((prev) => ({
+          ...prev,
           locationText: defaultLocationText,
           state: prev.detectedState || "",
         }));
-      } catch (error) {
-        if ((error as Error).name !== "AbortError") {
-          setAnswers((prev) => ({
-            ...prev,
-            locationText: defaultLocationText,
-            state: prev.detectedState || "",
-          }));
-        }
-      } finally {
-        if (!controller.signal.aborted) {
-          setIsLookingUpZip(false);
-        }
       }
+
+      setIsLookingUpZip(false);
     }, 180);
 
     return () => {
-      controller.abort();
+      isCancelled = true;
       window.clearTimeout(timeoutId);
     };
   }, [answers.zipCode, defaultLocationText, hasLoadedGeo, isRejectedPage]);
@@ -1273,6 +1332,7 @@ export default function Home() {
   }
 
   function rejectByAge() {
+    reportRejection("age_over_65");
     setAgeRejectedCookie();
 
     if (transitionTimeoutRef.current !== null) {
@@ -1299,6 +1359,7 @@ export default function Home() {
   }
 
   function rejectByNewYork() {
+    reportRejection("state_not_available");
     setAgeRejectedCookie();
 
     if (transitionTimeoutRef.current !== null) {
@@ -1374,15 +1435,26 @@ export default function Home() {
     setIsLookingUpZip(true);
 
     try {
-      const response = await fetch(`/api/zip/${zipCode}?strict=zippopotam`, {
-        cache: "no-store",
-      });
+      const result = await lookupX6uZip<ZipLookupResponse>(zipCode);
 
-      if (!response.ok) {
-        throw new Error("Ingresa un ZIP code real de EE.UU.");
+      if (result.kind === "unchecked") {
+        if (isNewYorkZipPrefix(zipCode)) {
+          rejectByNewYork();
+          return;
+        }
+
+        // Zippopotam no respondió: la persona sigue, sin ciudad ni estado.
+        setAnswers((prev) => ({
+          ...prev,
+          zipCode,
+          locationText: defaultLocationText,
+          state: "",
+        }));
+        transitionTo("name", "forward");
+        return;
       }
 
-      const data = (await response.json()) as ZipLookupResponse;
+      const data = result.kind === "found" ? result.data : null;
 
       if (!isResolvedUsZip(data, zipCode)) {
         throw new Error("Ingresa un ZIP code real de EE.UU.");
@@ -1419,10 +1491,10 @@ export default function Home() {
     }
   }
 
-  async function prepareLeadToken() {
-    if (leadToken) return leadToken;
+  async function prepareLeadToken(mustRenew = false) {
+    if (leadToken && !mustRenew) return leadToken;
 
-    const tokenResponse = await fetch("/api/lead-token", { cache: "no-store" });
+    const tokenResponse = await fetch("/api/lead-token?funnel=X6U", { cache: "no-store" });
 
     if (!tokenResponse.ok) {
       throw new Error("No pudimos preparar el envio seguro. Intenta nuevamente.");
@@ -1464,17 +1536,8 @@ export default function Home() {
 
     if (!answers.firstName.trim() || !answers.lastName.trim()) return;
 
-    if (
-      phoneValidationStatus !== "valid" ||
-      !phoneVerification ||
-      !phoneVerificationToken ||
-      phoneVerification.normalized !== normalizedPhone
-    ) {
-      setPhoneError(
-        phoneValidationStatus === "validating"
-          ? "Espera mientras verificamos tu número."
-          : "Ingresa un número móvil o fijo contactable.",
-      );
+    if (normalizedPhone.length !== 10) {
+      setPhoneError("Ingresa un número contactable de 10 dígitos.");
       return;
     }
 
@@ -1505,28 +1568,40 @@ export default function Home() {
 
     setIsSubmittingLead(true);
 
+    // El mismo ID en todos los intentos de este lead.
+    const session = getFunnelSession();
+    const tappedAt = Date.now();
+    leadIdentityRef.current ??= {
+      id: createUuid(),
+      createdAt: tappedAt,
+      fillSeconds: Math.max(0, Math.round((tappedAt - session.firstLoadAt) / 1000)),
+    };
+    const leadIdentity = leadIdentityRef.current;
+
     try {
       const resolvedZipCode = normalizeZipCode(answers.zipCode);
-      const zipResponse = await fetch(`/api/zip/${resolvedZipCode}?strict=zippopotam`, {
-        cache: "no-store",
-      });
-      const zipData = zipResponse.ok
-        ? ((await zipResponse.json()) as ZipLookupResponse)
-        : null;
+      const zipResult = await lookupX6uZip<ZipLookupResponse>(resolvedZipCode);
+      const isZipUnchecked = zipResult.kind === "unchecked";
+      const zipData = zipResult.kind === "found" ? zipResult.data : null;
 
-      if (!isResolvedUsZip(zipData, resolvedZipCode)) {
+      if (isZipUnchecked && isNewYorkZipPrefix(resolvedZipCode)) {
+        rejectByNewYork();
+        return;
+      }
+
+      if (!isZipUnchecked && !isResolvedUsZip(zipData, resolvedZipCode)) {
         setSubmitError("Necesitamos confirmar un ZIP code real para completar la solicitud.");
         transitionTo("state", "backward");
         return;
       }
 
-      if (isBlockedState(zipData.state)) {
+      if (isBlockedState(zipData?.state)) {
         rejectByNewYork();
         return;
       }
 
-      const resolvedState = zipData.state || "";
-      const resolvedLocationText = zipData.location || "";
+      const resolvedState = zipData?.state || "";
+      const resolvedLocationText = zipData?.location || "";
 
       const completedAnswers = {
         ...answers,
@@ -1538,12 +1613,12 @@ export default function Home() {
       const hasCompleteLeadData = [
         completedAnswers.ageGroup,
         completedAnswers.insuranceGoal,
-        completedAnswers.state,
+        isZipUnchecked || completedAnswers.state,
         completedAnswers.firstName.trim(),
         completedAnswers.lastName.trim(),
         normalizedPhone,
         completedAnswers.email.trim(),
-        completedAnswers.locationText,
+        isZipUnchecked || completedAnswers.locationText,
         completedAnswers.zipCode,
       ].every(Boolean);
 
@@ -1575,31 +1650,62 @@ export default function Home() {
           sub2,
         }).filter(([, value]) => value !== "" && value != null)
       );
+      const phoneLookup = phoneLookupRef.current;
+      if (phoneLookup && !phoneLookup.result) {
+        await Promise.race([
+          phoneLookup.finished,
+          new Promise((resolve) => window.setTimeout(resolve, phoneLookupMaxWaitMs)),
+        ]);
+      }
+
       const preparedLeadToken = await prepareLeadToken();
       const activeRuntimeConfig = runtimeConfigRef.current;
       const shouldUsePayPerCallThankYou = isPayPerCallWindowOpen(activeRuntimeConfig);
 
-      const response = await fetch("/api/lead-iul-v4", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-lead-token": preparedLeadToken,
-        },
-        body: JSON.stringify({
-          page: "/iul-v4",
-          answers: cleanedAnswers,
-          meta: {
-            deviceId: getOrCreateDeviceId(),
-            trustedFormCertUrl: getTrustedFormCertUrl(),
-            salePath: shouldUsePayPerCallThankYou ? "call" : "lead",
-            adaccountName,
-            adId,
-            leadUrl: leadUrlRef.current || window.location.href,
-            phoneVerification,
-            phoneVerificationToken,
+      const sendLead = (token: string) => {
+        leadAttemptRef.current += 1;
+
+        return fetch("/api/lead-iul-v4", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-lead-token": token,
           },
-        }),
-      });
+          body: JSON.stringify({
+            page: "/iul-v4",
+            answers: cleanedAnswers,
+            meta: {
+              deviceId: getOrCreateDeviceId(),
+              trustedFormCertUrl: getTrustedFormCertUrl(),
+              salePath: shouldUsePayPerCallThankYou ? "call" : "lead",
+              adaccountName,
+              adId,
+              leadUrl: leadUrlRef.current || window.location.href,
+            },
+            funnelCode: "X6U",
+            leadId: leadIdentity.id,
+            leadAttempt: leadAttemptRef.current,
+            leadAgeMs: Math.max(0, Date.now() - leadIdentity.createdAt),
+            session_id: session.id,
+            fillSeconds: leadIdentity.fillSeconds,
+            leadUrl: session.leadUrl,
+            referrer: session.referrer,
+            fingerprint: fingerprintRef.current.hash,
+            fingerprintSignals: fingerprintRef.current.signals,
+            city: zipData?.city || "",
+            citySource: zipData?.source || "",
+            phoneLookup: phoneLookup?.phone === normalizedPhone ? phoneLookup.result : null,
+            ...getMeterOrigin(),
+          }),
+        });
+      };
+
+      let response = await sendLead(preparedLeadToken);
+
+      if (response.status === 403) {
+        // El código venció: se pide otro y se reintenta una sola vez.
+        response = await sendLead(await prepareLeadToken(true));
+      }
 
       if (!response.ok) {
         const errorBody = (await response.json().catch(() => null)) as { error?: string } | null;
@@ -1611,6 +1717,7 @@ export default function Home() {
       } | null;
       const leadId = responseBody?.leadId;
       submittedLeadRef.current = true;
+      clearX6uSession();
       const leadEventId = createEventId("lead");
       const nextParams = new URLSearchParams(window.location.search);
       nextParams.set("funnel_id", "iul-v4");
@@ -2232,6 +2339,7 @@ export default function Home() {
                     name="tel"
                     value={formatPhoneDigits(answers.phoneNumber)}
                     onChange={(event) => {
+                      if (normalizeUsPhoneInput(event.target.value) === answers.phoneNumber) return;
                       phoneValidationRequestRef.current += 1;
                       phoneValidationAbortRef.current?.abort();
                       if (phoneValidationTimeoutRef.current !== null) {
@@ -2244,12 +2352,11 @@ export default function Home() {
                       }));
                       setHasBlurredPhone(false);
                       setPhoneValidationStatus("idle");
-                      setPhoneVerification(null);
-                      setPhoneVerificationToken("");
                       setPhoneError("");
                     }}
                     onInput={(event) => {
                       const nextPhone = normalizeUsPhoneInput(event.currentTarget.value);
+                      if (nextPhone === answers.phoneNumber) return;
                       phoneValidationRequestRef.current += 1;
                       phoneValidationAbortRef.current?.abort();
                       if (nextPhone !== answers.phoneNumber) {
@@ -2260,8 +2367,6 @@ export default function Home() {
                       }
                       setHasBlurredPhone(false);
                       setPhoneValidationStatus("idle");
-                      setPhoneVerification(null);
-                      setPhoneVerificationToken("");
                       setPhoneError("");
                     }}
                     onBlur={() => {
@@ -2325,7 +2430,7 @@ export default function Home() {
                 type="submit"
                 name="submit-lead"
                 data-tf-element-role="submit"
-                disabled={isSubmittingLead || phoneValidationStatus !== "valid"}
+                disabled={isSubmittingLead || normalizedPhone.length !== 10}
                 className="inline-flex h-[54px] items-center justify-center gap-2 rounded-full bg-[var(--brand)] px-6 text-[18px] font-semibold text-white transition disabled:cursor-wait disabled:opacity-70 hover:bg-[var(--brand-dark)]"
               >
                 <span>Ver mi cotización ahora</span>
@@ -2444,6 +2549,8 @@ export default function Home() {
   }
 
   return (
+    <>
+    <div hidden dangerouslySetInnerHTML={meterScriptsHtml} />
     <main className="min-h-screen bg-[var(--page-bg)] text-[var(--ink)]">
       <noscript>
         <img src="https://api.trustedform.com/ns.gif" alt="" />
@@ -2518,5 +2625,6 @@ export default function Home() {
         </p>
       </footer>
     </main>
+    </>
   );
 }

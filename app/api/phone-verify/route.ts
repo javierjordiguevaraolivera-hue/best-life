@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import {
   createPhoneVerificationToken,
   verifyPhoneWithVeriphone,
+  type VeriphoneResponse,
 } from "@/lib/phone-verification";
 
 function isAllowedOrigin(request: Request) {
@@ -16,12 +17,45 @@ function isAllowedOrigin(request: Request) {
   }
 }
 
+// Funnel X6U: Veriphone no decide nada, solo da el carrier y el tipo de línea.
+async function lookupPhoneForX6u(phone: unknown) {
+  const seen: { raw: VeriphoneResponse | null } = { raw: null };
+  const result = await verifyPhoneWithVeriphone(phone, {
+    fetchImpl: async (input, init) => {
+      const response = await fetch(input, init);
+      if (response.ok) seen.raw = await response.clone().json().catch(() => null);
+      return response;
+    },
+  });
+  const known = (value: unknown) => {
+    const text = String(value || "").trim();
+    return text.toLowerCase() === "unknown" ? "" : text;
+  };
+
+  return NextResponse.json({
+    ok: result.isValid,
+    normalized: result.normalized,
+    flags: result.flags,
+    lookup: {
+      carrier: known(seen.raw?.carrier),
+      phoneType: known(seen.raw?.phone_type).toLowerCase(),
+      phoneRegion: known(seen.raw?.phone_region),
+      countryCode: known(seen.raw?.country_code).toUpperCase(),
+    },
+  });
+}
+
 export async function POST(request: Request) {
   if (!isAllowedOrigin(request)) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
   const body = (await request.json().catch(() => null)) as { phone?: unknown } | null;
+
+  if (new URL(request.url).searchParams.get("funnel") === "X6U") {
+    return lookupPhoneForX6u(body?.phone);
+  }
+
   const result = await verifyPhoneWithVeriphone(body?.phone);
   const verificationToken = result.isValid
     ? createPhoneVerificationToken(result.normalized)

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
+import { seedX6uDeviceCookies } from '@/lib/x6u-cookies'
 
 const redirectTargetUrl = 'https://www.jk8gcxs.com/7659ZZ3/72P43GM/'
 const requiredPassword = 'MP14U7HB'
@@ -83,6 +84,19 @@ export function proxy(request: NextRequest) {
     request.cookies.get(v4TtAgeRejectedCookieName)?.value === 'true'
   ) {
     return NextResponse.redirect(new URL('/v4-tt/rechazo', request.url))
+  }
+
+  // Funnel X6U: siembra ec_dev y ec_dev_at. Si algo falla, la página sale igual.
+  if (request.nextUrl.pathname === '/iul-v4') {
+    try {
+      const response = NextResponse.next()
+      if (seedX6uDeviceCookies(request, response)) {
+        response.headers.set('Cache-Control', 'private, max-age=0, must-revalidate')
+      }
+      return response
+    } catch {
+      return NextResponse.next()
+    }
   }
 
   if (request.nextUrl.pathname !== '/trk') {

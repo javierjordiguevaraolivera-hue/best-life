@@ -53,6 +53,41 @@ async function lookupZip(zip: string): Promise<ResolvedLocation | null> {
   }
 }
 
+const X6U_ZIP_LOOKUP_TIMEOUT_MS = 3000;
+
+// Funnel X6U: distingue "ese ZIP no existe" (404) de "Zippopotam no respondió" (503).
+async function lookupZipForX6u(zip: string) {
+  try {
+    const response = await fetch(`https://api.zippopotam.us/us/${zip}`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(X6U_ZIP_LOOKUP_TIMEOUT_MS),
+    });
+
+    if (response.status === 404) {
+      return NextResponse.json({ error: "ZIP code not found" }, { status: 404 });
+    }
+
+    const data = response.ok ? ((await response.json()) as ZipApiResponse) : null;
+    const place = data?.places?.[0];
+
+    if (place?.["place name"] && place.state) {
+      return NextResponse.json({
+        location: `${place["place name"]}, ${place.state}`,
+        source: "zippopotam",
+        city: place["place name"],
+        country: "US",
+        state: place.state,
+        zipCode: data?.["post code"] || zip,
+        fallback: false,
+      } satisfies ResolvedLocation);
+    }
+  } catch {
+    // Sin respuesta a tiempo: la página sigue sin ciudad ni estado.
+  }
+
+  return NextResponse.json({ error: "ZIP lookup unavailable" }, { status: 503 });
+}
+
 export async function GET(
   request: Request,
   context: { params: Promise<{ zip: string }> }
@@ -62,6 +97,10 @@ export async function GET(
 
   if (!/^\d{5}$/.test(zip)) {
     return NextResponse.json({ error: "Invalid ZIP code" }, { status: 400 });
+  }
+
+  if (new URL(request.url).searchParams.get("funnel") === "X6U") {
+    return lookupZipForX6u(zip);
   }
 
   const zipLocation = await lookupZip(zip);
