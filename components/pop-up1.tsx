@@ -27,6 +27,8 @@ type PopUp1Props = {
   ringbaCampaignId?: string;
   ringbaTags?: Record<string, string>;
   continueUrl?: string;
+  /** false: no se guarda el número mostrado en /api/call-attribution (lo usa /iul-v4). */
+  saveCallAttribution?: boolean;
   onClose?: () => void;
 };
 
@@ -70,6 +72,7 @@ export default function PopUp1({
   ringbaCampaignId = defaultRingbaCampaignId,
   ringbaTags = {},
   continueUrl = "/thanks/call",
+  saveCallAttribution = true,
   onClose,
 }: PopUp1Props) {
   const primaryLinkRef = useRef<HTMLAnchorElement | null>(null);
@@ -101,7 +104,7 @@ export default function PopUp1({
         // Used only to keep the next page visually consistent with the popup.
       }
 
-      if (!leadId) return;
+      if (!leadId || !saveCallAttribution) return;
 
       const applicationId = getUrlParams().application_number || "";
 
@@ -150,7 +153,7 @@ export default function PopUp1({
       window.clearInterval(intervalId);
       window.clearTimeout(timeoutId);
     };
-  }, [leadId, open, phoneNumber]);
+  }, [leadId, open, phoneNumber, saveCallAttribution]);
 
   useEffect(() => {
     if (!open) return;

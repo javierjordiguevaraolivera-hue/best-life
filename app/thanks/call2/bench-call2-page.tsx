@@ -108,6 +108,15 @@ function formatPhone(value: string) {
   return `+1 (${national.slice(0, 3)}) ${national.slice(3, 6)}-${national.slice(6)}`;
 }
 
+// Los leads de /iul-v4 se guardan solo por n8n y su lead_id es un UUID. /iul-v4-identity comparte
+// el funnel_id, pero su lead_id lo pone Supabase (EID-...), y sigue guardando la llamada como siempre.
+function isIulV4Lead(funnelId: string, leadId: string) {
+  return (
+    funnelId === "iul-v4" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(leadId)
+  );
+}
+
 function getVisiblePrintedPhoneNumber() {
   if (typeof document === "undefined") return "";
 
@@ -228,7 +237,7 @@ export default function BenchCall2Page({
         // Best effort only.
       }
 
-      if (!leadId) return;
+      if (!leadId || isIulV4Lead(funnelId, leadId)) return;
 
       void fetch("/api/call-attribution", {
         method: "POST",
@@ -275,7 +284,7 @@ export default function BenchCall2Page({
       window.clearInterval(intervalId);
       window.clearTimeout(timeoutId);
     };
-  }, [basePhoneNumber, leadId, printedNumber, resolvedApplicationNumber]);
+  }, [basePhoneNumber, funnelId, leadId, printedNumber, resolvedApplicationNumber]);
 
   const trackContactClick = () => {
     const ringbaWindow = window as Window & {

@@ -2598,6 +2598,7 @@ export default function Home() {
         goal={submittedInsuranceGoal || answers.insuranceGoal}
         leadId={submittedLeadId}
         continueUrl={submittedContinueUrl || "/thanks/call2"}
+        saveCallAttribution={false}
         phoneNumber={runtimeConfig.payPerCallPhoneNumber}
         ringbaCampaignId={runtimeConfig.ringbaCampaignId}
         ringbaTags={{
